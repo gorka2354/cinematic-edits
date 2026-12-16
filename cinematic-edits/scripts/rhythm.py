@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Suggest music accents at source times. These are listening marks, not cut commands."""
 import argparse
+import csv
 import json
 from pathlib import Path
 import math
@@ -9,10 +10,10 @@ import sys
 import numpy as np
 
 
-def samples(p, start, duration):
+def samples(p, start, duration, rate=24000):
     a = sp.run(['ffmpeg', '-v', 'error', '-nostdin', '-xerror', '-ss', str(start),
                 '-protocol_whitelist', 'file,pipe', '-i', str(Path(p).resolve(strict=True)),
-                '-t', str(duration), '-map', '0:a:0', '-vn', '-sn', '-ar', '24000', '-ac', '1',
+                '-t', str(duration), '-map', '0:a:0', '-vn', '-sn', '-ar', str(rate), '-ac', '1',
                 '-f', 'f32le', 'pipe:1'], capture_output=True, creationflags=getattr(sp, 'CREATE_NO_WINDOW', 0))
     if a.returncode:
         raise RuntimeError(a.stderr.decode('utf-8', 'replace')[-250:])
@@ -78,6 +79,66 @@ def analyze(x, fps, bpm=None, first=None):
     return dict(candidates=choices, bpm=bpm, grid=grid, attacks=marks)
 
 
+def tick_grid(x, fps, bpm, first, start, cuts=None):
+    """Look for distinct high-frequency peaks near a known pulse in a 48 kHz mix."""
+    duration = len(x)/48000
+    if first >= duration:
+        raise ValueError('First tick is outside the decoded audio')
+    step = 60./bpm
+    radius = min(.080, .25*step)
+    size = 384  # 8 ms windows, one measurement per millisecond
+    if len(x) < size:
+        raise ValueError('Decoded audio is shorter than one tick window')
+    # A padded excerpt can create a false click at either cut. Use full windows.
+    windows = np.lib.stride_tricks.sliding_window_view(x, size)[::48]
+    center_ms = size//(2*48)
+    taper = np.hanning(size)
+    grid = []
+    remaining = set()
+    if cuts is not None:
+        with Path(cuts).open(encoding='utf-8-sig', newline='') as f:
+            reader = csv.DictReader(f)
+            if 'out_start' not in (reader.fieldnames or []):
+                raise ValueError('Expected an out_start column in the cuts CSV')
+            for i, row in enumerate(reader, 2):
+                try:
+                    t = float(row['out_start'])
+                except (TypeError, ValueError):
+                    raise ValueError(f'Bad cut at CSV line {i}') from None
+                if not math.isfinite(t) or t < 0:
+                    raise ValueError(f'Bad cut at CSV line {i}')
+                if t > 0 and start <= t < start+duration:
+                    remaining.add(round(t*fps))
+    for t in np.arange(first, duration, step):
+        left = max(0, round((t-radius)*1000)-center_ms)
+        right = min(len(windows), round((t+radius)*1000)-center_ms+1)
+        # 125 Hz per bin. Isolate the bright click from bass and sustained notes.
+        band = np.fft.rfft(windows[left:right]*taper)[:, 41:114]
+        energy = np.linalg.norm(band, axis=1)
+        j = int(np.argmax(energy))
+        found = energy[j] > max(.002, 2*np.median(energy))
+        peak = (left+j+center_ms)/1000 if found else None
+        clock = start+peak if found else None
+        mark = dict(t=round(float(t), 6), frame=round(t*fps), nearby_attack=peak,
+                    source_frame=round(clock*fps) if found else None)
+        if cuts is not None:
+            # One cut per click. A missing click cannot consume a cut.
+            chosen = None
+            if found:
+                options = [f for f in remaining if -step/2 <= f/fps-start-t < step/2]
+                if options:
+                    chosen = min(options, key=lambda f: (abs(f/fps-clock), f))
+                    remaining.remove(chosen)
+            mark.update(cut_frame=chosen,
+                        delta_frames=None if chosen is None else chosen-mark['source_frame'],
+                        delta_ms=None if chosen is None else round((chosen/fps-clock)*1000, 3))
+        grid.append(mark)
+    result = dict(bpm=bpm, grid=grid)
+    if cuts is not None:
+        result['unmatched_cut_frames'] = sorted(remaining)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('music')
@@ -86,6 +147,8 @@ def main():
     parser.add_argument('--fps', type=float, default=60)
     parser.add_argument('--bpm', type=float, help='Override the estimated pulse')
     parser.add_argument('--first', type=float, help='Known first beat in seconds relative to the selected passage')
+    parser.add_argument('--ticks', action='store_true', help='Check a known click pulse with --bpm and --first')
+    parser.add_argument('--cuts', help='With --ticks, compare out_start seconds on the full timeline')
     parser.add_argument('--out', required=True)
     opt = parser.parse_args()
     if not (opt.start >= 0 and opt.fps > 0 and opt.duration >= 1 and
@@ -93,13 +156,28 @@ def main():
         parser.error('Invalid time, frame rate or tempo')
     if not all(math.isfinite(x) for x in (opt.start, opt.fps, opt.duration)):
         parser.error('Use finite numbers')
-    x = samples(opt.music,opt.start,opt.duration)
-    result = analyze(x,opt.fps,opt.bpm,opt.first)
-    result.update(source_start_s=opt.start, fps=opt.fps, seconds=len(x)/24000,
-                  origin='Times and frame indices are relative to the selected passage')
+    if opt.cuts and not opt.ticks:
+        parser.error('--cuts requires --ticks')
+    if opt.ticks and (opt.bpm is None or opt.first is None):
+        parser.error('--ticks requires --bpm and --first')
+    rate = 48000 if opt.ticks else 24000
+    x = samples(opt.music, opt.start, opt.duration, rate)
+    if opt.ticks:
+        result = tick_grid(x, opt.fps, opt.bpm, opt.first, opt.start, opt.cuts)
+        origin = ('t, frame and nearby_attack are relative to the selected passage. '
+                  'Source and cut frames are absolute. Positive deltas mean a late cut.')
+    else:
+        result = analyze(x, opt.fps, opt.bpm, opt.first)
+        origin = 'Times and frame indices are relative to the selected passage'
+    result.update(source_start_s=opt.start, fps=opt.fps, seconds=len(x)/rate, origin=origin)
     with Path(opt.out).open('x',encoding='utf-8') as f:
         json.dump(result,f,ensure_ascii=False,indent=2)
-    print(result['candidates'], len(result['attacks']), 'attacks')
+    if opt.ticks:
+        print(sum(m['source_frame'] is not None for m in result['grid']), 'peaks in', len(result['grid']), 'windows')
+        if opt.cuts:
+            print('Unmatched cut frames', result['unmatched_cut_frames'])
+    else:
+        print(result['candidates'], len(result['attacks']), 'attacks')
     print('Check the pulse, half/double time and offbeats by ear.')
 
 

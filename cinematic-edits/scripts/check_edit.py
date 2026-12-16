@@ -36,6 +36,34 @@ def check_speed(path):
         raise ValueError('No timing rows')
 
 
+def guard_projection(map_x, map_y, alpha, source_shape, *, inset=2., feather=8.):
+    """Report source-edge exposure and return a tapered copy of a 2-D opacity map.
+
+    Coordinates and margins are in source pixels, including after any lens warp.
+    source_shape is (height, width[, channels]). Use on every frame before blending.
+    """
+    h, w = source_shape[:2]
+    if min(h, w) <= 0 or not (math.isfinite(inset) and inset >= 0 and
+                             math.isfinite(feather) and feather > 0):
+        raise ValueError('Invalid source shape, inset or feather')
+    x, y, a = (np.asarray(z, dtype=np.float32) for z in (map_x, map_y, alpha))
+    if a.ndim != 2 or x.shape != a.shape or y.shape != a.shape:
+        raise ValueError('Use equally sized 2-D coordinates and opacity')
+    if not np.all((a >= 0) & (a <= 1)):
+        raise ValueError('Opacity must be finite and in [0, 1]')
+    distance = np.minimum(np.minimum(x, w-1-x), np.minimum(y, h-1-y))
+    visible = a > 0
+    finite = np.isfinite(distance)
+    unsafe = visible & (~finite | (distance <= inset))
+    margins = distance[visible & finite]
+    report = dict(unsafe_pixels=int(unsafe.sum()),
+                  min_margin_px=float(margins.min()) if margins.size else None,
+                  peak_unsafe_alpha=float(a[unsafe].max()) if unsafe.any() else 0.)
+    distance[~finite] = 0
+    t = np.clip((distance-inset)/feather, 0., 1.)
+    return a * (t*t*(3-2*t)), report
+
+
 def isolated_frames(frames):
     """Find a sudden change immediately followed by a return to the same shot."""
     def delta(a, b):
