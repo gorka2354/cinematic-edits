@@ -1,0 +1,4 @@
+interface:
+  display_name: "Cinematic Edits"
+  short_description: "Музыкальные эдиты из сцен, реплик и живых реакций"
+  default_prompt: "Используй $cinematic-edits для монтажа короткого ролика по сценам и репликам. Проверь темп движений, синхрон и склейки на слух и покадрово."
